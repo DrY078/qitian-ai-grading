@@ -1,11 +1,14 @@
 // yj.mjs — 七天网络阅卷核心工具（CDP via Edge remote-debugging）
 // 用法：
-//   node tools\yj.mjs state                     # 读当前阅卷页状态
-//   node tools\yj.mjs lines                     # 列出各线账号（不打印密码）
-//   node tools\yj.mjs grab <tag>                # 抓当前卷图（examId 校验）→ data/shots/<tag>.jpg|.png|.json
-//   node tools\yj.mjs submit <tag> <分> "备注"   # 判分提交（进度+1且换卷才记成功）
-//   node tools\yj.mjs submit <tag> <分> "备注" --api   # 直接走 SaveReview 接口（新版界面最稳）
-//   node tools\yj.mjs verify <tag>              # 核对最后一条记录与平台是否一致
+//   node tools\yj.mjs state                      # 读当前阅卷页状态
+//   node tools\yj.mjs lines                      # 列出各线账号（不打印密码）
+//   node tools\yj.mjs grab <tag>                 # 抓当前卷原图（examId 校验）→ data/shots/<tag>.jpg + .json
+//   node tools\yj.mjs submit <tag> <分> "备注"    # 判分提交；必须先 grab 过该 tag；进度+1 且换卷（以 reload 后为准）
+//   node tools\yj.mjs submit <tag> <分> "备注" --api   # 直连 SaveReview 接口（新版界面最稳）
+//   node tools\yj.mjs group <题组>                # 把当前窗口切到指定题组（改写 URL 的 tz/th 参数）
+//   node tools\yj.mjs enter                      # 重进阅卷页（reload + 等待出卷）
+//   node tools\yj.mjs shot <tag>                 # 整页截图（仅取证，不用于判分）
+//   node tools\yj.mjs verify [<tag>]             # 核对最后一条记录与平台当前状态
 // 环境变量覆盖：YJ_PORT / YJ_LINE / YJ_GROUP / YJ_LOG / YJ_FLAGS / YJ_SHOTS
 // 要求：Node.js ≥ 22（全局 WebSocket / fetch）
 
@@ -13,66 +16,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { parseYaml, parsePageText } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-
-// ---------------- 极简 YAML 子集解析（键值/嵌套/列表/注释，够用） ----------------
-function parseYaml(text) {
-  const lines = text.split(/\r?\n/).map((raw, i) => ({ raw, no: i + 1 }))
-    .filter(l => { const t = l.raw.trim(); return t && !t.startsWith('#'); });
-  function val(s) {
-    if (s === '') return '';
-    if (/^"(.*)"$/.test(s)) return s.slice(1, -1);
-    if (/^'(.*)'$/.test(s)) return s.slice(1, -1);
-    if (s === 'true' || s === 'false') return s === 'true';
-    if (/^-?\d+$/.test(s)) return Number(s);
-    if (/^-?\d+\.\d+$/.test(s)) return Number(s);
-    return s;
-  }
-  const stripComment = s => String(s).replace(/^\s*#.*$/, '').replace(/\s+#.*$/, '').trim();
-  const root = {};
-  const stack = [{ indent: -1, value: root }];
-  for (let i = 0; i < lines.length; i++) {
-    const { raw, no } = lines[i];
-    const indent = raw.match(/^ */)[0].length;
-    const content = raw.trim();
-    if (content.startsWith('- ')) {
-      while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
-      const parent = stack[stack.length - 1].value;
-      if (!Array.isArray(parent)) throw new Error(`line ${no}: '-' under a non-list`);
-      const rest = stripComment(content.slice(2).trim());
-      const mm = rest.match(/^([^:]+):(?:\s*(.*))?$/);
-      if (mm) {
-        const item = {};
-        parent.push(item);
-        stack.push({ indent, value: item });
-        const v = mm[2] === undefined || mm[2] === '' ? '' : val(stripComment(mm[2]));
-        item[mm[1].trim()] = v;
-      } else {
-        parent.push(val(rest));
-      }
-      continue;
-    }
-    const m = content.match(/^([^:]+):(?:\s*(.*))?$/);
-    if (!m) throw new Error(`line ${no}: 无法解析 "${content}"`);
-    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
-    const parent = stack[stack.length - 1].value;
-    const key = m[1].trim();
-    const rawVal = m[2] === undefined ? undefined : stripComment(m[2]);
-    const next = lines[i + 1];
-    const nextIndent = next ? next.raw.match(/^ */)[0].length : -1;
-    const nextIsList = next && nextIndent > indent && next.raw.trim().startsWith('- ');
-    if (rawVal === undefined || rawVal === '') {
-      parent[key] = nextIsList ? [] : {};
-      if (nextIndent > indent) stack.push({ indent, value: parent[key] });
-    } else {
-      parent[key] = val(rawVal);
-    }
-  }
-  return root;
-}
 
 function loadConfig(name) {
   const p = path.join(ROOT, 'config', name);
@@ -90,7 +38,7 @@ const accounts = cfgAccounts.accounts || [];
 const exam = cfgExam.exam || {};
 const groups = exam.groups || [];
 const groupOrder = exam.groupOrder || groups.map(g => g.id);
-const settings = { params: cfgExam.exam?.sampleSize ? { sampleSize: cfgExam.exam.sampleSize, batchSize: cfgExam.exam.batchSize } : {}, ...cfgSettings };
+const settings = cfgSettings || {};
 const params = { sampleSize: 20, batchSize: 50, relayWaitMinutes: 1, submitTimeoutMs: 30000, ...(settings.params || {}) };
 const paths = { workDir: './data', rubric: 'config/rubric.md', ...(settings.paths || {}) };
 const workDir = path.resolve(ROOT, paths.workDir);
@@ -132,19 +80,16 @@ async function cdp(port) {
 async function pageState(c) {
   const raw = await c.ev(`document.body.innerText`);
   const url = await c.ev(`location.href`);
+  const p = parsePageText(raw);
   const hash = (url || '').split('#')[1] || '';
   const qs = new URLSearchParams(hash.split('?')[1] || '');
-  const m = raw.match(/试题ID[:：]\s*(\d+)/);
-  const pm = raw.match(/(\d+)\/(\d+)\/(\d+)/);
   return {
+    ...p,
     url, host: (url || '').replace(/^https?:\/\//, '').split('/')[0],
     isNew: /yj5/.test(url || ''),
-    examId: m ? m[1] : '',
-    prog: pm ? pm[0] : '',
     tz: qs.get('tz') || '',
     examGuid: qs.get('examGuid') || '',
     teacherGuid: qs.get('teacherGuid') || '',
-    marking: !!m,
   };
 }
 
@@ -190,6 +135,16 @@ async function doLines() {
   if (!accounts.length) console.log('config/accounts.yaml 还没有账号，请先填写');
 }
 
+async function doShot(tag) {
+  const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
+  const c = await cdp(port);
+  const shot = await c.send('Page.captureScreenshot', { format: 'png' });
+  const out = path.join(SHOTS, `${tag}.png`);
+  fs.writeFileSync(out, Buffer.from(shot.data, 'base64'));
+  console.log('SHOT', JSON.stringify({ tag, file: out, note: '仅取证截图，判分请用 grab 的原图' }));
+  c.ws.close();
+}
+
 async function doGrab(tag) {
   const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
   const c = await cdp(port);
@@ -198,9 +153,16 @@ async function doGrab(tag) {
   const lineId = pickLine(port);
   const group = resolveGroup(before, lineId);
   const meta = { tag, ts: new Date().toISOString(), line: lineId, group, examId: before.examId, prog: before.prog, source: '', url: '', bytes: 0 };
+  const fail = (reason) => {
+    meta.reason = reason;
+    fs.writeFileSync(path.join(SHOTS, `${tag}.missing.json`), JSON.stringify(meta, null, 2));
+    console.error('GRAB_FAIL 缺图·待核：' + reason + '（已写 ' + tag + '.missing.json，不判分、不写 0）');
+    c.ws.close(); process.exit(1);
+  };
 
   // 路径一（新版）：ReviewData 接口取当前卷原图，itemId 必须 == 页面试题ID
-  if (before.isNew && before.examGuid) {
+  if (before.isNew) {
+    if (!before.examGuid) return fail('新版界面拿不到 examGuid，无法从 ReviewData 取原图');
     try {
       const cookies = (await c.send('Network.getAllCookies')).cookies.filter(x => x.domain.includes('7net.cc'));
       const ck = [...new Map(cookies.map(x => [x.name, x.value])).entries()].map(([n, v]) => `${n}=${v}`).join('; ');
@@ -213,58 +175,40 @@ async function doGrab(tag) {
         const it = j?.data?.list?.[0];
         if (it && String(it.id) === String(before.examId)) { found = it; break; }
       }
-      if (found && (found.image?.url2 || found.image?.url)) {
-        const imgUrl = found.image.url2 || found.image.url;
-        const r = await fetch(imgUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-        if (!r.ok) throw new Error('图片 HTTP ' + r.status);
-        const buf = Buffer.from(await r.arrayBuffer());
-        if (buf.length < 500) throw new Error('图片太小，疑似占位图');
-        const out = path.join(SHOTS, `${tag}.jpg`);
-        fs.writeFileSync(out, buf);
-        meta.source = 'reviewdata'; meta.url = imgUrl; meta.bytes = buf.length; meta.itemId = found.id;
-        meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-        fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
-        console.log('OK', JSON.stringify(meta));
-        c.ws.close(); return;
-      }
-    } catch (e) { console.log('REVIEWDATA_FAIL', e.message); }
+      if (!found) return fail('ReviewData 里找不到当前 examId ' + before.examId);
+      const imgUrl = found.image?.url2 || found.image?.url;
+      if (!imgUrl) return fail('当前卷没有图片地址');
+      const r = await fetch(imgUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+      if (!r.ok) return fail('图片下载 HTTP ' + r.status);
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length < 500) return fail('图片太小，疑似占位图');
+      const out = path.join(SHOTS, `${tag}.jpg`);
+      fs.writeFileSync(out, buf);
+      meta.source = 'reviewdata'; meta.url = imgUrl; meta.bytes = buf.length; meta.itemId = found.id;
+      meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+      fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
+      console.log('OK', JSON.stringify(meta));
+      c.ws.close(); return;
+    } catch (e) { return fail('ReviewData 抓图异常：' + e.message); }
   }
 
-  // 质量守则第 1 条：新版界面绝不回退到「页面最后一张 yjimage」（会抓到下一份卷）。
-  // performance 抓图只允许旧版界面使用。
-  if (before.isNew) {
-    console.log('NEWUI_NO_FULL_IMAGE 新版界面取不到 ReviewData 原图：不抓页面缓存图，仅截图兜底，判分前请人工确认卷面。');
-  } else {
-    // 路径二（旧版）：performance 里最后一张 yjimage 原图
-    try {
-      const urls = await c.ev(`JSON.stringify(performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/yjimage|oss/i.test(u)).slice(-5))`);
-      const arr = JSON.parse(urls || '[]');
-      if (arr.length) {
-        const r = await fetch(arr[arr.length - 1], { headers: { 'User-Agent': 'Mozilla/5.0' } });
-        const buf = Buffer.from(await r.arrayBuffer());
-        if (r.ok && buf.length > 500) {
-          const out = path.join(SHOTS, `${tag}.jpg`);
-          fs.writeFileSync(out, buf);
-          meta.source = 'performance'; meta.url = arr[arr.length - 1]; meta.bytes = buf.length;
-          meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-          fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
-          console.log('OK', JSON.stringify(meta));
-          c.ws.close(); return;
-        }
-      }
-    } catch (e) { console.log('PERF_FAIL', e.message); }
-  }
-
-  // 路径三：整页截图兜底（取证用，判分需谨慎）
-  const shot = await c.send('Page.captureScreenshot', { format: 'png' });
-  const buf = Buffer.from(shot.data, 'base64');
-  const out = path.join(SHOTS, `${tag}.png`);
-  fs.writeFileSync(out, buf);
-  meta.source = 'screenshot'; meta.bytes = buf.length;
-  meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-  fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
-  console.log('OK', JSON.stringify(meta), '（仅截图兜底：判分前请确认卷面完整）');
-  c.ws.close();
+  // 路径二（旧版）：performance 里最后一张 yjimage 原图；失败同样按缺图处理
+  try {
+    const urls = await c.ev(`JSON.stringify(performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/yjimage|oss/i.test(u)).slice(-5))`);
+    const arr = JSON.parse(urls || '[]');
+    if (!arr.length) return fail('旧版页面取不到 yjimage 图片地址');
+    const r = await fetch(arr[arr.length - 1], { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!r.ok) return fail('旧版图片下载 HTTP ' + r.status);
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length < 500) return fail('旧版图片太小，疑似占位图');
+    const out = path.join(SHOTS, `${tag}.jpg`);
+    fs.writeFileSync(out, buf);
+    meta.source = 'performance'; meta.url = arr[arr.length - 1]; meta.bytes = buf.length;
+    meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
+    console.log('OK', JSON.stringify(meta));
+    c.ws.close(); return;
+  } catch (e) { return fail('旧版抓图异常：' + e.message); }
 }
 
 async function doSubmit(tag, score, note) {
@@ -282,15 +226,44 @@ async function doSubmit(tag, score, note) {
   const logFile = process.env.YJ_LOG || path.join(SCORES, `scores-${lineId}-${group}.csv`);
   const flagFile = process.env.YJ_FLAGS || path.join(SCORES, `flags-${lineId}-${group}.jsonl`);
   const stamp = new Date().toISOString();
+
+  // 安全校验 1：必须先 grab 过该 tag，且页面当前卷与 grab 记录是同一份（防重复执行/抓错卷）
+  const metaFile = path.join(SHOTS, `${tag}.json`);
+  if (!fs.existsSync(metaFile)) {
+    console.error(`NO_GRAB_RECORD 找不到 ${tag}.json：必须先 node tools\\yj.mjs grab ${tag}，再 submit，保证分数落在同一份卷上。`);
+    c.ws.close(); process.exit(6);
+  }
+  let meta = null;
+  try { meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch {}
+  if (!meta || !meta.examId) {
+    console.error('BAD_GRAB_RECORD ' + tag + '.json 无 examId，请重新 grab。');
+    c.ws.close(); process.exit(6);
+  }
+  if (String(meta.examId) !== String(before.examId)) {
+    console.error(`EXAM_MISMATCH 页面当前卷(${before.examId})与 grab 记录(${meta.examId})不一致：可能已提交过或抓错卷。请重新 grab ${tag} 后再 submit。`);
+    c.ws.close(); process.exit(6);
+  }
+  // 安全校验 2：该 tag 已在 flags 里提交过则拒绝重复提交
+  if (fs.existsSync(flagFile)) {
+    const done = fs.readFileSync(flagFile, 'utf8').split(/\r?\n/).filter(Boolean).some(l => {
+      try { return JSON.parse(l).tag === tag; } catch { return false; }
+    });
+    if (done) {
+      console.error('ALREADY_SUBMITTED ' + tag + ' 已在 flags 中提交过，拒绝重复提交。');
+      c.ws.close(); process.exit(7);
+    }
+  }
+
+  // 提交后一律 reload，以服务端渲染后的页面状态为准（不信任提交瞬间的瞬时状态）
   const waitAdvance = async () => {
     await sleep(1500);
+    await c.send('Page.reload', { ignoreCache: false });
+    await sleep(12000);
     let after = await pageState(c);
-    // 平台计数会延迟：先不动页面观察 12 秒，没变化再 reload 观察一轮
-    if (after.prog === before.prog && after.examId === before.examId) {
-      for (let i = 0; i < 8; i++) { await sleep(1500); after = await pageState(c); if (after.prog !== before.prog && after.examId !== before.examId) return after; }
-      await c.send('Page.reload', { ignoreCache: false });
-      await sleep(12000);
-      for (let i = 0; i < 12; i++) { after = await pageState(c); if (after.examId && after.prog !== before.prog) break; await sleep(1500); }
+    for (let i = 0; i < 12; i++) {
+      if (after.finished || (after.examId && after.examId !== before.examId && after.prog !== before.prog)) break;
+      await sleep(1500);
+      after = await pageState(c);
     }
     return after;
   };
@@ -369,18 +342,65 @@ async function doSubmit(tag, score, note) {
     after = await waitAdvance();
   }
 
-  // 质量守则：进度 +1 **且** 换卷才算成功（与红线、历史脚本 yj14api 一致）
-  const ok = after.examId !== before.examId && after.prog !== before.prog;
-  console.log('AFTER', JSON.stringify({ before: { examId: before.examId, prog: before.prog }, after: { examId: after.examId, prog: after.prog } }));
+  // 质量守则：reload 后「进度 +1 且换卷」才算成功；组末出现完成页按组末成功处理
+  const ok = after.finished || (after.examId !== before.examId && after.prog !== before.prog);
+  console.log('AFTER', JSON.stringify({ before: { examId: before.examId, prog: before.prog }, after: { examId: after.examId, prog: after.prog, finished: after.finished } }));
   if (!ok) {
-    console.error('VERIFY_FAILED 进度没涨或没换卷：先 reload 人工核对是否已入账，确认没进才重试一次。本次未写记录。');
+    console.error('VERIFY_FAILED reload 后进度没涨或没换卷：确认没入账才重试一次。本次未写记录。');
     c.ws.close(); process.exit(5);
   }
   const noteSafe = (note || '').replace(/"/g, '""');
-  fs.appendFileSync(logFile, `${stamp},${tag},${score},${before.prog}->${after.prog},"${noteSafe}"\n`);
-  fs.appendFileSync(flagFile, JSON.stringify({ tag, score, note: note || '', examId: before.examId, nextExamId: after.examId, ts: stamp }) + '\n');
-  console.log('SUCCESS', JSON.stringify({ tag, score, examId: before.examId, nextExamId: after.examId, prog: before.prog + '->' + after.prog, log: path.basename(logFile) }));
+  fs.appendFileSync(logFile, `${stamp},${tag},${score},${before.prog}->${after.finished ? '完成' : after.prog},"${noteSafe}"\n`);
+  fs.appendFileSync(flagFile, JSON.stringify({ tag, score, note: note || '', examId: before.examId, nextExamId: after.examId, finished: !!after.finished, ts: stamp }) + '\n');
+  console.log('SUCCESS', JSON.stringify({ tag, score, examId: before.examId, nextExamId: after.examId, prog: before.prog + '->' + (after.finished ? '完成' : after.prog), log: path.basename(logFile) }));
   c.ws.close();
+}
+
+async function doGroup(tz) {
+  const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
+  const c = await cdp(port);
+  const before = await pageState(c);
+  let newUrl;
+  if (before.isNew) {
+    // 新版：hash 路由 #/marking?...&tz=...，改写 tz 后导航
+    const base = before.url.split('#')[0];
+    const hash = before.url.split('#')[1] || '/marking';
+    const [hpath, hquery = ''] = hash.split('?');
+    const qs = new URLSearchParams(hquery);
+    qs.set('tz', tz);
+    newUrl = `${base}#${hpath}?${qs.toString()}`;
+  } else {
+    // 旧版：query 参数 th=
+    const u = new URL(before.url);
+    u.searchParams.set('th', tz);
+    newUrl = u.toString();
+  }
+  console.log('NAV', newUrl);
+  await c.ev(`location.replace(${JSON.stringify(newUrl)})`);
+  let st = before;
+  for (let i = 0; i < 20; i++) {
+    await sleep(1500);
+    st = await pageState(c);
+    if (st.examId || st.finished) break;
+  }
+  console.log(JSON.stringify({ group: tz, ...st }, null, 2));
+  c.ws.close();
+  if (!st.examId && !st.finished) process.exit(1);
+}
+
+async function doEnter() {
+  const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
+  const c = await cdp(port);
+  await c.send('Page.reload', { ignoreCache: false });
+  let st = await pageState(c);
+  for (let i = 0; i < 20; i++) {
+    if (st.examId || st.finished) break;
+    await sleep(1500);
+    st = await pageState(c);
+  }
+  console.log(JSON.stringify(st, null, 2));
+  c.ws.close();
+  if (!st.examId && !st.finished) process.exit(1);
 }
 
 async function doVerify(tag) {
@@ -395,7 +415,7 @@ async function doVerify(tag) {
     const rows = fs.readFileSync(flagFile, 'utf8').split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
     last = tag ? rows.filter(r => r.tag === tag).pop() : rows.pop();
   }
-  console.log(JSON.stringify({ platform: { examId: s.examId, prog: s.prog, tz: s.tz }, lastRecord: last || null }, null, 2));
+  console.log(JSON.stringify({ platform: { examId: s.examId, prog: s.prog, tz: s.tz, finished: s.finished }, lastRecord: last || null }, null, 2));
   c.ws.close();
 }
 
@@ -403,6 +423,9 @@ switch (action) {
   case 'state': await doState(); break;
   case 'lines': await doLines(); break;
   case 'grab': if (!args[0]) { console.error('usage: grab <tag>'); process.exit(1); } await doGrab(args[0]); break;
+  case 'shot': if (!args[0]) { console.error('usage: shot <tag>'); process.exit(1); } await doShot(args[0]); break;
+  case 'group': if (!args[0]) { console.error('usage: group <题组>'); process.exit(1); } await doGroup(args[0]); break;
+  case 'enter': await doEnter(); break;
   case 'submit': {
     const tag = args[0]; const score = Number(args[1]); const note = args.slice(2).filter(a => !a.startsWith('--')).join(' ');
     if (!tag || !Number.isFinite(score)) { console.error('usage: submit <tag> <分数> "备注" [--api]'); process.exit(1); }
@@ -412,9 +435,12 @@ switch (action) {
   case 'verify': await doVerify(args[0]); break;
   default:
     console.log(`yj.mjs — 七天网络阅卷工具
-  state                读当前阅卷页状态（线/题组/examId/进度）
+  state                读当前阅卷页状态（线/题组/examId/进度/完成态）
   lines                列出各线账号（不含密码）
-  grab <tag>           抓当前卷图（examId 校验）→ data/shots/
-  submit <tag> <分> "备注" [--api]   判分提交，成功自动写 CSV+JSONL
+  grab <tag>           抓当前卷原图（examId 校验）；失败=缺图·待核，退出码非 0
+  shot <tag>           整页截图（仅取证，不用于判分）
+  submit <tag> <分> "备注" [--api]   判分提交；要求先 grab 过该 tag，reload 确认后写 CSV+JSONL
+  group <题组>          把当前窗口切到指定题组
+  enter                重进阅卷页（reload + 等待出卷）
   verify [<tag>]       核对最后一条记录与平台当前状态`);
 }

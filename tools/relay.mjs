@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { localDate } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -87,9 +88,8 @@ const endNum = startNum + batchSize - 1;
 const pad = n => String(n).padStart(3, '0');
 const gi = groupOrder.indexOf(group);
 const nextGroup = gi >= 0 && gi < groupOrder.length - 1 ? groupOrder[gi + 1] : '(无，全部题组完成)';
-// 用北京时间生成日期，避免 0–8 点归档名少一天
-const d = new Date();
-const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+// 用本机时区生成日期（保证凌晨 0–8 点归档名不落前一天）
+const today = localDate();
 
 const prompt = `你是「${exam.name}」批量阅卷的 ${line} 线下一棒。只批 ${group}，只碰 ${line} 线窗口（端口 ${acct.port}）。
 

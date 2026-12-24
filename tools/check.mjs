@@ -9,6 +9,7 @@ const ROOT = path.resolve(HERE, '..');
 let errors = 0, warns = 0;
 const err = m => { console.error('[错误] ' + m); errors++; };
 const warn = m => { console.log('[警告] ' + m); warns++; };
+const info = m => console.log('[提示] ' + m);
 const ok = m => console.log('[通过] ' + m);
 
 // Node 版本
@@ -93,10 +94,13 @@ if (a.cfg) {
     if (!x.port) { err(`线 ${x.id} 缺 port`); continue; }
     if (ports.has(String(x.port))) err(`端口 ${x.port} 重复`);
     ports.add(String(x.port));
-    for (const k of ['username', 'password', 'orgCode']) {
+    for (const k of ['username', 'orgCode']) {
       const v = String(x[k] || '');
-      if (!v || /账号|密码|组织代码/.test(v)) warn(`线 ${x.id} 的 ${k} 还是占位符（正式开工前必须填）`);
+      if (!v || /账号|组织代码/.test(v)) warn(`线 ${x.id} 的 ${k} 还是占位符（正式开工前必须填）`);
     }
+    // 密码仅用于人工登录，本库代码不读取；占位只提示不报警告
+    const pv = String(x.password || '');
+    if (!pv || /密码/.test(pv)) info(`线 ${x.id} 的 password 未填（仅人工登录时需要，代码不会读取）`);
     ok(`线 ${x.id}：端口 ${x.port}，账号 ${String(x.username || '').slice(0, 12)}…`);
   }
 }
@@ -131,8 +135,20 @@ else {
 }
 
 // 工具链
-for (const f of ['tools/yj.mjs', 'tools/summary.mjs', 'tools/relay.mjs', 'tools/launch-edge.mjs']) {
+for (const f of ['tools/yj.mjs', 'tools/lib.mjs', 'tools/summary.mjs', 'tools/relay.mjs', 'tools/launch-edge.mjs']) {
   if (!fs.existsSync(path.join(ROOT, f))) err(`缺 ${f}`);
+}
+
+// Edge 路径（settings.yaml 或 example）
+const s = load('settings.yaml');
+if (s.cfg) {
+  const edge = s.cfg.browser && s.cfg.browser.edgePath;
+  if (edge) {
+    if (fs.existsSync(edge)) ok(`Edge: ${edge}`);
+    else warn(`Edge 路径不存在：${edge}（按 settings.yaml 的 browser.edgePath 修改）`);
+  } else {
+    info('settings 未配置 browser.edgePath（launch-edge 会用默认路径或 PATH 里的 msedge）');
+  }
 }
 
 console.log(`\n结果：${errors} 个错误，${warns} 个警告。`);

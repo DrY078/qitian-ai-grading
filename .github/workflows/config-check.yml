@@ -16,5 +16,7 @@ jobs:
       # check.mjs 会对缺真实配置给警告（非阻塞），只对语法/结构错误报错。
       - name: 配置与工具链体检
         run: node tools/check.mjs
+      - name: 单元测试
+        run: node tools/test.mjs
       - name: 脚本语法检查
-        run: node --check tools/yj.mjs && node --check tools/summary.mjs && node --check tools/relay.mjs && node --check tools/launch-edge.mjs && node --check tools/check.mjs
+        run: node --check tools/yj.mjs && node --check tools/lib.mjs && node --check tools/summary.mjs && node --check tools/relay.mjs && node --check tools/launch-edge.mjs && node --check tools/check.mjs && node --check tools/test.mjs
