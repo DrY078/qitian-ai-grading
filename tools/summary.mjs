@@ -6,17 +6,75 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
-const SCORES = path.resolve(ROOT, process.env.YJ_SCORES || 'data/scores');
 const disputes = process.argv.includes('--disputes');
 
-// ---- 读取题组配置（满分/顺序）----
-let groups = [];
-try {
-  const t = fs.readFileSync(path.join(ROOT, 'config', 'exam.yaml'), 'utf8');
-  const ids = [...t.matchAll(/^\s*-\s*id:\s*"?([^"\n]+)"?/gm)].map(m => m[1].trim());
-  const scores = [...t.matchAll(/fullScore:\s*(\d+)/gm)].map(m => Number(m[1]));
-  groups = ids.map((id, i) => ({ id, fullScore: scores[i] || 0 }));
-} catch { /* 无 exam.yaml 时按文件名兜底 */ }
+// ---- 极简 YAML 子集解析（与 check.mjs 同款）----
+function parseYaml(text) {
+  const lines = text.split(/\r?\n/).map((raw, i) => ({ raw, no: i + 1 }))
+    .filter(l => { const t = l.raw.trim(); return t && !t.startsWith('#'); });
+  function val(s) {
+    if (s === '') return '';
+    if (/^"(.*)"$/.test(s)) return s.slice(1, -1);
+    if (/^'(.*)'$/.test(s)) return s.slice(1, -1);
+    if (s === 'true' || s === 'false') return s === 'true';
+    if (/^-?\d+$/.test(s)) return Number(s);
+    if (/^-?\d+\.\d+$/.test(s)) return Number(s);
+    return s;
+  }
+  const stripComment = s => String(s).replace(/^\s*#.*$/, '').replace(/\s+#.*$/, '').trim();
+  const root = {};
+  const stack = [{ indent: -1, value: root }];
+  for (let i = 0; i < lines.length; i++) {
+    const { raw, no } = lines[i];
+    const indent = raw.match(/^ */)[0].length;
+    const content = raw.trim();
+    if (content.startsWith('- ')) {
+      while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+      const parent = stack[stack.length - 1].value;
+      if (!Array.isArray(parent)) throw new Error(`line ${no}: '-' under a non-list`);
+      const rest = stripComment(content.slice(2).trim());
+      const mm = rest.match(/^([^:]+):(?:\s*(.*))?$/);
+      if (mm) {
+        const item = {};
+        parent.push(item);
+        stack.push({ indent, value: item });
+        item[mm[1].trim()] = mm[2] === undefined || mm[2] === '' ? '' : val(stripComment(mm[2]));
+      } else parent.push(val(rest));
+      continue;
+    }
+    const m = content.match(/^([^:]+):(?:\s*(.*))?$/);
+    if (!m) throw new Error(`line ${no}: 无法解析 "${content}"`);
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    const parent = stack[stack.length - 1].value;
+    const key = m[1].trim();
+    const rawVal = m[2] === undefined ? undefined : stripComment(m[2]);
+    const next = lines[i + 1];
+    const nextIndent = next ? next.raw.match(/^ */)[0].length : -1;
+    const nextIsList = next && nextIndent > indent && next.raw.trim().startsWith('- ');
+    if (rawVal === undefined || rawVal === '') {
+      parent[key] = nextIsList ? [] : {};
+      if (nextIndent > indent) stack.push({ indent, value: parent[key] });
+    } else parent[key] = val(rawVal);
+  }
+  return root;
+}
+
+function readCfg(name) {
+  const p = path.join(ROOT, 'config', name);
+  const pEx = p.replace('.yaml', '.example.yaml');
+  const f = fs.existsSync(p) ? p : pEx;
+  if (!fs.existsSync(f)) return null;
+  try { return parseYaml(fs.readFileSync(f, 'utf8')); } catch { return null; }
+}
+
+// ---- 读取配置（settings 的 workDir / exam 的题组满分，均带回退）----
+const cfgSettings = readCfg('settings.yaml') || {};
+const workDir = process.env.YJ_WORKDIR || (cfgSettings.paths && cfgSettings.paths.workDir) || 'data';
+const SCORES = path.resolve(ROOT, process.env.YJ_SCORES || path.join(workDir, 'scores'));
+const cfgExam = readCfg('exam.yaml') || {};
+const exam = cfgExam.exam || {};
+const groups = (exam.groups || []).map(g => ({ id: g.id, fullScore: Number(g.fullScore) || 0 }));
+const groupOrder = exam.groupOrder || groups.map(g => g.id);
 
 function groupOf(file, tag) {
   const m = String(file).match(/scores-(?:[^-]+)-(.+)\.csv$/i);
@@ -52,7 +110,7 @@ for (const r of rows) byTag.set(r.tag, r);
 const list = [...byTag.values()];
 if (!list.length) { console.log('scores 目录没有记录'); process.exit(0); }
 
-const order = [...(groups.map(g => g.id)), '未分组'];
+const order = [...groupOrder, '未分组'];
 const stat = {};
 for (const r of list) (stat[r.group] ||= []).push(r);
 
@@ -62,12 +120,15 @@ for (const g of [...new Set([...Object.keys(stat), ...order])]) {
   const sc = arr.map(x => x.score);
   const sum = sc.reduce((a, b) => a + b, 0);
   const avg = (sum / sc.length).toFixed(2);
-  const full = groups.find(x => x.id === g)?.fullScore || Math.max(...sc);
+  const conf = groups.find(x => x.id === g);
+  // 配置里有满分用配置；没有才用组内最高分兜底（并标注「兜底」）
+  const full = conf && conf.fullScore > 0 ? conf.fullScore : Math.max(...sc);
+  const fullNote = conf && conf.fullScore > 0 ? '' : '（满分兜底）';
   const dist = {};
   for (const s of sc) dist[s] = (dist[s] || 0) + 1;
   const keys = Object.keys(dist).map(Number).sort((a, b) => b - a);
   console.log(`\n== ${g} ==`);
-  console.log(`份数 ${sc.length}，均分 ${avg}，得分率 ${full ? ((sum / sc.length / full) * 100).toFixed(1) + '%' : '?'}，0分卷 ${dist[0] || 0}，满分卷 ${dist[full] || 0}`);
+  console.log(`份数 ${sc.length}，均分 ${avg}，得分率 ${full ? ((sum / sc.length / full) * 100).toFixed(1) + '%' : '?'}，0分卷 ${dist[0] || 0}，满分卷 ${dist[full] || 0}${fullNote}`);
   console.log('分布：' + keys.map(k => `${k}分×${dist[k]}`).join('  '));
   if (!disputes) console.log('明细：' + arr.slice(0, 400).map(x => `${x.tag}=${x.score}`).join(' '));
 }

@@ -2,9 +2,10 @@
 
 把「七天网络（7net）阅卷」的完整流程打包成 **克隆即用** 的库：定标准 → 试评 → 独立回评 → 争议定稿 → 批量接力阅卷 → 人工复核 → 阅卷报告，全程由 AI agent 执行。
 
-**其他 agent 拿来只需要做两件事**：
-1. 填 `config/accounts.yaml`（多个账号密码，一条线一个）；
-2. 补一份阅卷标准（`config/rubric.md`，有模板）。
+**其他 agent 拿来只需要填三样东西**：
+1. `config/accounts.yaml`（多个账号密码，一条线一个）；
+2. `config/exam.yaml`（考试名 + 各题组满分/步长）；
+3. 一份阅卷标准（`config/rubric.md`，有模板；也可让 agent 按第 1–4 步生成后你定稿）。
 
 其余全部照 `AGENTS.md` 跑。
 

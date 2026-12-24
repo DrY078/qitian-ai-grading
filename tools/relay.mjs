@@ -78,14 +78,18 @@ const exam = cfg.exam || {};
 const groups = exam.groups || [];
 const groupOrder = exam.groupOrder || groups.map(g => g.id);
 const gc = groups.find(g => g.id === group) || { id: group, fullScore: 0, scoreStep: 1 };
-const batchSize = exam.batchSize || 50;
+// 批量大小：settings.yaml 优先，其次 exam.yaml，最后默认 50
+const settingsCfg = readCfg('settings.yaml');
+const batchSize = (settingsCfg.params && settingsCfg.params.batchSize) || exam.batchSize || 50;
 const acctCfg = readCfg('accounts.yaml');
 const acct = (acctCfg.accounts || []).find(a => a.id === line) || { port: '?' };
 const endNum = startNum + batchSize - 1;
 const pad = n => String(n).padStart(3, '0');
 const gi = groupOrder.indexOf(group);
 const nextGroup = gi >= 0 && gi < groupOrder.length - 1 ? groupOrder[gi + 1] : '(无，全部题组完成)';
-const today = new Date().toISOString().slice(0, 10);
+// 用北京时间生成日期，避免 0–8 点归档名少一天
+const d = new Date();
+const today = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
 const prompt = `你是「${exam.name}」批量阅卷的 ${line} 线下一棒。只批 ${group}，只碰 ${line} 线窗口（端口 ${acct.port}）。
 

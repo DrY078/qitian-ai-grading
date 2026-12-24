@@ -230,24 +230,30 @@ async function doGrab(tag) {
     } catch (e) { console.log('REVIEWDATA_FAIL', e.message); }
   }
 
-  // 路径二（旧版/兜底）：performance 里最后一张 yjimage 原图
-  try {
-    const urls = await c.ev(`JSON.stringify(performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/yjimage|oss/i.test(u)).slice(-5))`);
-    const arr = JSON.parse(urls || '[]');
-    if (arr.length) {
-      const r = await fetch(arr[arr.length - 1], { headers: { 'User-Agent': 'Mozilla/5.0' } });
-      const buf = Buffer.from(await r.arrayBuffer());
-      if (r.ok && buf.length > 500) {
-        const out = path.join(SHOTS, `${tag}.jpg`);
-        fs.writeFileSync(out, buf);
-        meta.source = 'performance'; meta.url = arr[arr.length - 1]; meta.bytes = buf.length;
-        meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-        fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
-        console.log('OK', JSON.stringify(meta));
-        c.ws.close(); return;
+  // 质量守则第 1 条：新版界面绝不回退到「页面最后一张 yjimage」（会抓到下一份卷）。
+  // performance 抓图只允许旧版界面使用。
+  if (before.isNew) {
+    console.log('NEWUI_NO_FULL_IMAGE 新版界面取不到 ReviewData 原图：不抓页面缓存图，仅截图兜底，判分前请人工确认卷面。');
+  } else {
+    // 路径二（旧版）：performance 里最后一张 yjimage 原图
+    try {
+      const urls = await c.ev(`JSON.stringify(performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/yjimage|oss/i.test(u)).slice(-5))`);
+      const arr = JSON.parse(urls || '[]');
+      if (arr.length) {
+        const r = await fetch(arr[arr.length - 1], { headers: { 'User-Agent': 'Mozilla/5.0' } });
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (r.ok && buf.length > 500) {
+          const out = path.join(SHOTS, `${tag}.jpg`);
+          fs.writeFileSync(out, buf);
+          meta.source = 'performance'; meta.url = arr[arr.length - 1]; meta.bytes = buf.length;
+          meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+          fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
+          console.log('OK', JSON.stringify(meta));
+          c.ws.close(); return;
+        }
       }
-    }
-  } catch (e) { console.log('PERF_FAIL', e.message); }
+    } catch (e) { console.log('PERF_FAIL', e.message); }
+  }
 
   // 路径三：整页截图兜底（取证用，判分需谨慎）
   const shot = await c.send('Page.captureScreenshot', { format: 'png' });
@@ -277,12 +283,14 @@ async function doSubmit(tag, score, note) {
   const flagFile = process.env.YJ_FLAGS || path.join(SCORES, `flags-${lineId}-${group}.jsonl`);
   const stamp = new Date().toISOString();
   const waitAdvance = async () => {
-    await sleep(1200);
+    await sleep(1500);
     let after = await pageState(c);
-    if (after.prog === before.prog || after.examId === before.examId) {
+    // 平台计数会延迟：先不动页面观察 12 秒，没变化再 reload 观察一轮
+    if (after.prog === before.prog && after.examId === before.examId) {
+      for (let i = 0; i < 8; i++) { await sleep(1500); after = await pageState(c); if (after.prog !== before.prog && after.examId !== before.examId) return after; }
       await c.send('Page.reload', { ignoreCache: false });
-      await sleep(4000);
-      for (let i = 0; i < 10; i++) { after = await pageState(c); if (after.examId) break; await sleep(1000); }
+      await sleep(12000);
+      for (let i = 0; i < 12; i++) { after = await pageState(c); if (after.examId && after.prog !== before.prog) break; await sleep(1500); }
     }
     return after;
   };
@@ -361,10 +369,11 @@ async function doSubmit(tag, score, note) {
     after = await waitAdvance();
   }
 
-  const ok = after.examId !== before.examId || after.prog !== before.prog;
+  // 质量守则：进度 +1 **且** 换卷才算成功（与红线、历史脚本 yj14api 一致）
+  const ok = after.examId !== before.examId && after.prog !== before.prog;
   console.log('AFTER', JSON.stringify({ before: { examId: before.examId, prog: before.prog }, after: { examId: after.examId, prog: after.prog } }));
   if (!ok) {
-    console.error('VERIFY_FAILED 进度没涨且没换卷：先 reload 人工核对是否已入账，确认没进才重试一次。本次未写记录。');
+    console.error('VERIFY_FAILED 进度没涨或没换卷：先 reload 人工核对是否已入账，确认没进才重试一次。本次未写记录。');
     c.ws.close(); process.exit(5);
   }
   const noteSafe = (note || '').replace(/"/g, '""');
