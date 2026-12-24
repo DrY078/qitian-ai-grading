@@ -1,0 +1,20 @@
+name: config-check
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # 新克隆的仓库只有 *.example.yaml 与占位 rubric.md：
+      # check.mjs 会对缺真实配置给警告（非阻塞），只对语法/结构错误报错。
+      - name: 配置与工具链体检
+        run: node tools/check.mjs
+      - name: 脚本语法检查
+        run: node --check tools/yj.mjs && node --check tools/summary.mjs && node --check tools/relay.mjs && node --check tools/launch-edge.mjs && node --check tools/check.mjs

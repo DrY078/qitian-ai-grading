@@ -1,0 +1,19 @@
+# ============================================================
+# 流程参数（可全部留默认；复制为 settings.yaml 再改）
+# ============================================================
+
+params:
+  sampleSize: 20              # 试评样本份数（第 2 步）与回评份数（第 3 步）
+  batchSize:  50              # 批量阅卷每棒份数（第 5 步）
+  relayWaitMinutes: 1         # 每棒收尾后，下一棒自动任务延迟多少分钟开跑
+  submitTimeoutMs: 30000      # 提交后等待平台响应的时间上限
+
+paths:
+  workDir: ./data             # 运行产出根目录（scores/shots/archive/round1/round2/out）
+  rubric: config/rubric.md    # ★ 定稿阅卷标准（第 4 步产出，第 5 步起每棒必读）
+  examPaper: data/exam/paper       # 原卷图片目录（第 1 步用）
+  examAnswers: data/exam/answers   # 官方答案图片目录（第 1 步用）
+
+browser:
+  edgePath: "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"
+  # 找不到 Edge 就把上面的路径改成本机实际路径；或用 msedge.exe（已在 PATH 时）

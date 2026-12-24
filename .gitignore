@@ -1,0 +1,12 @@
+# 账号与隐私（永远不提交）
+config/accounts.yaml
+config/settings.yaml
+
+# 运行产出（试卷图、分数记录、归档；目录由工具自动创建）
+data/
+
+# 系统
+node_modules/
+.DS_Store
+Thumbs.db
+*.tmp

@@ -1,0 +1,42 @@
+# ============================================================
+# 七天网络多账号配置
+# 用法：复制本文件为 accounts.yaml，填入真实信息。
+# accounts.yaml 已被 .gitignore 排除，不会进 git 仓库。
+# 每条线 = 一个账号 = 一个 Edge 窗口（独立 user-data-dir + CDP 端口）
+# ============================================================
+
+platform:
+  loginUrl: https://office.7net.cc/     # 登录入口（人工登录用，agent 不要自己输密码）
+  newUi:    https://yj5.7net.cc         # 新版阅卷界面（Vue 版）
+  oldUi:    https://yj.7net.cc          # 旧版界面（layui 版）
+
+# ---- 账号清单：有几个账号就列几条，ID 用单个大写字母 ----
+accounts:
+  - id: A                       # 线名；标签 A-001、CSV scores-A-<题组>.csv
+    username: "账号A的用户名"     # ★ 必填
+    password: "账号A的密码"       # ★ 必填
+    orgCode:  "组织代码"          # ★ 必填（登录首页的组织代码）
+    port: 9225                   # 本线 Edge CDP 调试端口（各线必须不同）
+    teacherGuid: ""              # 可选：进入阅卷页后 URL 里的 teacherGuid；留空则工具自动从页面抓
+    defaultGroup: ""             # 可选：本线默认题组（如 一.13），留空按 exam.yaml 顺序
+
+  - id: B
+    username: "账号B的用户名"
+    password: "账号B的密码"
+    orgCode:  "组织代码"
+    port: 9223
+    teacherGuid: ""
+    defaultGroup: ""
+
+  - id: C
+    username: "账号C的用户名"
+    password: "账号C的密码"
+    orgCode:  "组织代码"
+    port: 9224
+    teacherGuid: ""
+    defaultGroup: ""
+
+# ---- 说明 ----
+# 1. 一个账号只能一处登录：三线并行 = 三个不同账号；同一账号别在别处再登。
+# 2. 端口只是本机 CDP 调试端口，跟平台无关；9223–9225 只是习惯值。
+# 3. 密码只存在本文件；任何产出文件（CSV/归档/报告）都不许出现密码。
