@@ -95,7 +95,7 @@ const prompt = `你是「${exam.name}」批量阅卷的 ${line} 线下一棒。�
 
 开工先做：
 1. 读 config/rubric.md（定稿标准）+ workflow/05-质量守则与红线.md。
-2. node tools\\yj.mjs state 确认窗口在阅卷页、当前题组 ${group}、本账号已阅数是 ${startNum - 1}。
+2. node tools\\yj.mjs state 确认窗口在阅卷页、当前题组 ${group}。标签全流程连续编号：本棒从 ${line}-${pad(startNum)} 起（上一棒末序号是 ${pad(startNum - 1)}）。
 3. 错线/错题组/掉线 → 停下报告，不要硬来。
 
 本棒任务：

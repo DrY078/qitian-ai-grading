@@ -30,6 +30,7 @@ node tools\check.mjs
 ## 2. 窗口与账号
 
 - `config/accounts.yaml` 里每条线 = 一个账号 = 一个 Edge 窗口（独立 user-data-dir + CDP 端口）。
+- **线跟人走，不跟端口走**：工具按「URL 里的 teacherGuid / 页面上的账号姓名」识别当前窗口属于哪条线；重登后账号和端口对调也不影响记录归属。
 - 窗口已由主人用 `node tools\launch-edge.mjs` 启动并**人工登录过**。你不需要登录，只需要：
   ```powershell
   node tools\yj.mjs state
@@ -60,11 +61,13 @@ node tools\check.mjs
 3. 读图判分（read_image；看不清用 tools\crop.py 裁切放大再看）
 4. node tools\yj.mjs submit <tag> <分数> "简注"
    # 新版界面优先加 --api（直接走 SaveReview 接口，最稳）
-5. 看返回：进度 +1 且 examId 变了 = 成功（CSV/JSONL 已自动落盘）
+5. 看返回：reload 后「本账号已阅数 +1 且换卷」= 成功（CSV/JSONL 已自动落盘；组末出现完成页时工具会回查服务端队列再判定）
    没变 = 先 reload 核对，确认没入账再重试一次，绝不连续点提交
 ```
 
-- 标签：`<线>-<三位序号>`，例如 A 线 `A-001`。起点 = 开工时平台该题组**本账号已阅数 +1**，一棒连续 50 个。
+- 试评（第 2 步）若要零风险，用**模式 B 离线判分**：`node tools\yj.mjs offline <起序号> <份数>` 只把卷面图拉到本地（不动平台队列），判分结果写 `data/round1/scores-试评.csv`，不执行 submit。
+
+- 标签：`<线>-<三位序号>`，例如 A 线 `A-001`。**全流程连续编号、跨题组不重置**（A-001、A-002…一路往后），起点 = 本线已用最大序号 + 1（首次从 001 开始）。不要按「本组已阅数」编号，否则跨题组会撞号、汇总去重会丢数据。
 - 分数必须落在题组满分内，且是 `scoreStep` 的整数倍（如某组只收偶数分，`config/exam.yaml` 里配 `scoreStep: 2`；提交工具会自动校验）。
 - CSV 一行 = `ISO时间,tag,分数,进度前→后,备注`；JSONL 一行带 `examId`（回评改分要靠它）。
 

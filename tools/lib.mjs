@@ -58,7 +58,27 @@ export function parsePageText(raw) {
   const prog = (text.match(/(\d+)\/(\d+)\/(\d+)/) || [])[0] || '';
   const finished = /已完成当前考试科目全部题组评阅任务|恭喜/.test(text);
   const firstLine = text.split('\n').map(x => x.trim()).find(Boolean) || '';
-  return { examId, prog, finished, title: firstLine, marking: !!examId };
+  return { examId, prog, finished, title: firstLine, marking: !!examId, raw: text };
+}
+
+// ---- 解析进度 "本账号已阅/配额/剩余总量" ----
+export function parseProg(prog) {
+  const m = String(prog || '').match(/(\d+)\/(\d+)\/(\d+)/);
+  if (!m) return { self: NaN, quota: NaN, remain: NaN, raw: prog || '' };
+  return { self: Number(m[1]), quota: Number(m[2]), remain: Number(m[3]), raw: prog };
+}
+
+// ---- 提交后推进判定（纯函数，可测试）----
+// 返回：'ok' 已阅数+1且换卷 / 'need-server-check' 出现完成页或读不到数字，需服务端回查 / 'fail' 未推进
+export function judgeAdvance(beforeProg, afterProg, beforeExamId, afterExamId, finished) {
+  const b = parseProg(beforeProg);
+  const a = parseProg(afterProg);
+  const selfAdvanced = Number.isFinite(b.self) && Number.isFinite(a.self) && a.self === b.self + 1;
+  const examChanged = String(afterExamId || '') !== String(beforeExamId || '');
+  if (selfAdvanced && examChanged) return 'ok';
+  if (finished || !String(afterExamId || '')) return 'need-server-check';
+  if (examChanged && !selfAdvanced) return 'fail';      // 换了卷但本账号已阅数没+1：不是本次提交入的账
+  return 'fail';
 }
 
 // ---- 解析 scores CSV 行：ISO时间,tag,分数,进度前->后,"备注" ----

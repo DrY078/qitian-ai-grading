@@ -85,9 +85,11 @@ function load(name) {
 
 // 账号
 const a = load('accounts.yaml');
+const realAccounts = a.used && !a.used.includes('.example.yaml');   // 真实配置 → 占位符算硬错误
+const strict = (m, isReal) => (isReal ? err(m) : warn(m));
 if (a.cfg) {
   const list = a.cfg.accounts || [];
-  if (!list.length) warn('accounts 列表为空');
+  if (!list.length) strict('accounts 列表为空', realAccounts);
   const ports = new Set();
   for (const x of list) {
     if (!x.id) { err('有账号缺 id'); continue; }
@@ -96,7 +98,7 @@ if (a.cfg) {
     ports.add(String(x.port));
     for (const k of ['username', 'orgCode']) {
       const v = String(x[k] || '');
-      if (!v || /账号|组织代码/.test(v)) warn(`线 ${x.id} 的 ${k} 还是占位符（正式开工前必须填）`);
+      if (!v || /账号|组织代码/.test(v)) strict(`线 ${x.id} 的 ${k} 还是占位符（正式开工前必须填）`, realAccounts);
     }
     // 密码仅用于人工登录，本库代码不读取；占位只提示不报警告
     const pv = String(x.password || '');
@@ -107,21 +109,22 @@ if (a.cfg) {
 
 // 考试/题组
 const e = load('exam.yaml');
+const realExam = e.used && !e.used.includes('.example.yaml');
 if (e.cfg) {
   const exam = e.cfg.exam || {};
   const groups = exam.groups || [];
-  if (!exam.name) warn('exam.name 未填');
-  if (!groups.length) warn('groups 为空');
+  if (!exam.name) strict('exam.name 未填', realExam);
+  if (!groups.length) strict('groups 为空', realExam);
   for (const g of groups) {
     if (!g.id) { err('有题组缺 id'); continue; }
     if (!(g.fullScore > 0)) err(`题组 ${g.id} 缺满分 fullScore`);
-    if (!(g.scoreStep >= 1)) warn(`题组 ${g.id} 未配 scoreStep（按 1 处理）`);
+    if (!(g.scoreStep >= 1)) strict(`题组 ${g.id} 未配 scoreStep（按 1 处理）`, realExam);
     ok(`题组 ${g.id}：满分 ${g.fullScore}，步长 ${g.scoreStep || 1}`);
   }
   const order = exam.groupOrder || [];
   if (order.length) {
     const ids = groups.map(g => g.id);
-    for (const o of order) if (!ids.includes(o)) warn(`groupOrder 里的 ${o} 不在 groups 里`);
+    for (const o of order) if (!ids.includes(o)) strict(`groupOrder 里的 ${o} 不在 groups 里`, realExam);
   }
 }
 
@@ -130,7 +133,8 @@ const rubric = path.join(ROOT, 'config', 'rubric.md');
 if (!fs.existsSync(rubric)) err('缺 config/rubric.md');
 else {
   const t = fs.readFileSync(rubric, 'utf8');
-  if (/尚未定稿/.test(t)) warn('config/rubric.md 还是占位文件：批量阅卷前必须走完第 1–4 步定稿');
+  // 有真实账号配置却还没定稿标准 → 硬错误；纯新克隆（只有 example）→ 警告
+  if (/尚未定稿/.test(t)) strict('config/rubric.md 还是占位文件：批量阅卷前必须走完第 1–4 步定稿', realAccounts || realExam);
   else ok('config/rubric.md 已就绪');
 }
 

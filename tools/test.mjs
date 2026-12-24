@@ -1,7 +1,7 @@
 // test.mjs — 本地单元测试（node:test，零依赖）：node tools\test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseYaml, parsePageText, parseCsvLine, summarize, localDate } from './lib.mjs';
+import { parseYaml, parsePageText, parseProg, judgeAdvance, parseCsvLine, summarize, localDate } from './lib.mjs';
 
 test('parseYaml：嵌套键值/列表/注释/引号', () => {
   const y = parseYaml(`
@@ -84,6 +84,21 @@ test('summarize：无配置时满分取组内最高并标注兜底', () => {
   const g = s.perGroup[0];
   assert.equal(g.full, 7);
   assert.equal(g.fullFromConfig, false);
+});
+
+test('parseProg：本账号已阅/配额/剩余', () => {
+  assert.deepEqual(parseProg('50/92/462'), { self: 50, quota: 92, remain: 462, raw: '50/92/462' });
+  assert.ok(Number.isNaN(parseProg('').self));
+});
+
+test('judgeAdvance：已阅数+1且换卷才算成功', () => {
+  assert.equal(judgeAdvance('49/92/462', '50/92/461', '111', '222', false), 'ok');
+  // 换了卷但本账号已阅数没 +1：不是本次入的账（别人批完导致换卷）
+  assert.equal(judgeAdvance('49/92/462', '49/92/460', '111', '222', false), 'fail');
+  // 出现完成页、读不到数字和 examId → 需要服务端回查
+  assert.equal(judgeAdvance('49/92/462', '', '111', '', true), 'need-server-check');
+  // 没换卷 → 失败
+  assert.equal(judgeAdvance('49/92/462', '50/92/462', '111', '111', false), 'fail');
 });
 
 test('localDate：YYYY-MM-DD 格式', () => {

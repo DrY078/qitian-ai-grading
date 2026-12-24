@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { parseYaml, parsePageText } from './lib.mjs';
+import { parseYaml, parsePageText, parseProg, judgeAdvance } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -47,9 +47,22 @@ const SCORES = path.resolve(ROOT, process.env.YJ_SCORES || path.join(workDir, 's
 fs.mkdirSync(SHOTS, { recursive: true });
 fs.mkdirSync(SCORES, { recursive: true });
 
-function lineOfPort(port) {
+// 线与账号的绑定：线跟「人」走，不跟端口走。
+// 优先级：YJ_LINE > URL 里的 teacherGuid > 页面上的账号姓名 > 端口映射。
+function resolveLine(port, state) {
+  if (process.env.YJ_LINE) return process.env.YJ_LINE;
+  if (state && state.teacherGuid) {
+    const a = accounts.find(x => x.teacherGuid && String(x.teacherGuid) === String(state.teacherGuid));
+    if (a) return a.id;
+  }
+  if (state && state.raw) {
+    for (const a of accounts) {
+      const name = String(a.username || '').trim();
+      if (name && !/账号/.test(name) && state.raw.includes(name)) return a.id;
+    }
+  }
   const a = accounts.find(x => String(x.port) === String(port));
-  return a ? a.id : (process.env.YJ_LINE || 'X');
+  return a ? a.id : 'X';
 }
 
 // ---------------- CDP 客户端 ----------------
@@ -98,8 +111,8 @@ const action = process.argv[2];
 const args = process.argv.slice(3);
 const flagApi = args.includes('--api');
 
-function pickLine(port) {
-  return process.env.YJ_LINE || lineOfPort(port);
+function pickLine(port, state) {
+  return resolveLine(port, state);
 }
 
 function resolveGroup(state, lineId) {
@@ -118,7 +131,7 @@ async function doState() {
   const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
   const c = await cdp(port);
   const s = await pageState(c);
-  const lineId = pickLine(port);
+  const lineId = pickLine(port, s);
   const group = resolveGroup(s, lineId);
   const gc = groupConf(group);
   console.log(JSON.stringify({
@@ -150,7 +163,7 @@ async function doGrab(tag) {
   const c = await cdp(port);
   const before = await pageState(c);
   if (!before.examId) { console.error('NOT_MARKING', JSON.stringify(before)); c.ws.close(); process.exit(1); }
-  const lineId = pickLine(port);
+  const lineId = pickLine(port, before);
   const group = resolveGroup(before, lineId);
   const meta = { tag, ts: new Date().toISOString(), line: lineId, group, examId: before.examId, prog: before.prog, source: '', url: '', bytes: 0 };
   const fail = (reason) => {
@@ -211,12 +224,42 @@ async function doGrab(tag) {
   } catch (e) { return fail('旧版抓图异常：' + e.message); }
 }
 
+// 关掉页面上的确认弹窗（组末「当前任务已完成…是否继续评阅？」等）
+async function dismissDialogs(c) {
+  try {
+    await c.ev(`(()=>{
+      const btns=[...document.querySelectorAll('button, a.layui-layer-btn0, .layui-layer-btn a')];
+      const hit=btns.find(b=>/继续|确认|确定|下一题组/.test(b.innerText||''));
+      if(hit){hit.click();return 'clicked:'+hit.innerText.trim();}
+      return 'none';
+    })()`);
+  } catch { /* 页面无弹窗则忽略 */ }
+}
+
+// 服务端回查：本卷是否已被消费（从本账号任务队列消失）
+async function serverConsumed(c, before) {
+  if (!before.isNew || !before.examGuid) return null;   // 旧版/缺 examGuid 无法回查
+  try {
+    const cookies = (await c.send('Network.getAllCookies')).cookies.filter(x => x.domain.includes('7net.cc'));
+    const ck = [...new Map(cookies.map(x => [x.name, x.value])).entries()].map(([n, v]) => `${n}=${v}`).join('; ');
+    const qs = new URLSearchParams((before.url.split('#')[1] || '').split('?')[1] || '');
+    for (const start of [0, 1, 2, 3]) {
+      const q = new URLSearchParams(qs); q.set('direction', '1'); q.set('start', String(start)); q.set('length', '1'); q.set('reviewMode', '0');
+      const r = await fetch('https://yj5.7net.cc/yj-api/Review/ReviewData?' + q, { headers: { Cookie: ck, 'User-Agent': 'Mozilla/5.0' } });
+      const j = await r.json();
+      const it = j?.data?.list?.[0];
+      if (it && String(it.id) === String(before.examId)) return false;   // 还在队列里：没入账
+    }
+    return true;   // 队列里找不到本卷：已消费
+  } catch { return null; }
+}
+
 async function doSubmit(tag, score, note) {
   const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
-  const lineId = pickLine(port);
   const c = await cdp(port);
   const before = await pageState(c);
   if (!before.examId) { console.error('NOT_MARKING', JSON.stringify(before)); c.ws.close(); process.exit(1); }
+  const lineId = pickLine(port, before);
   const group = resolveGroup(before, lineId);
   const gc = groupConf(group);
   if (!(score >= 0 && score <= gc.fullScore && score % gc.scoreStep === 0)) {
@@ -259,10 +302,15 @@ async function doSubmit(tag, score, note) {
     await sleep(1500);
     await c.send('Page.reload', { ignoreCache: false });
     await sleep(12000);
+    await dismissDialogs(c);          // 组末弹窗「是否继续评阅？」点继续
+    await sleep(1500);
     let after = await pageState(c);
     for (let i = 0; i < 12; i++) {
-      if (after.finished || (after.examId && after.examId !== before.examId && after.prog !== before.prog)) break;
+      const verdict = judgeAdvance(before.prog, after.prog, before.examId, after.examId, after.finished);
+      // 只在「确认成功」或「真正的完成页」时停；页面还在加载（无 examId 且无完成提示）继续等
+      if (verdict === 'ok' || (verdict === 'need-server-check' && after.finished)) break;
       await sleep(1500);
+      await dismissDialogs(c);
       after = await pageState(c);
     }
     return after;
@@ -342,16 +390,25 @@ async function doSubmit(tag, score, note) {
     after = await waitAdvance();
   }
 
-  // 质量守则：reload 后「进度 +1 且换卷」才算成功；组末出现完成页按组末成功处理
-  const ok = after.finished || (after.examId !== before.examId && after.prog !== before.prog);
-  console.log('AFTER', JSON.stringify({ before: { examId: before.examId, prog: before.prog }, after: { examId: after.examId, prog: after.prog, finished: after.finished } }));
+  // 质量守则：reload 后以「本账号已阅数 +1 且换卷」为准；出现完成页时再回查服务端队列
+  const verdict = judgeAdvance(before.prog, after.prog, before.examId, after.examId, after.finished);
+  let ok = verdict === 'ok';
+  let serverNote = '';
+  if (verdict === 'need-server-check') {
+    const consumed = await serverConsumed(c, before);
+    if (consumed === true) { ok = true; serverNote = '（服务端回查：本卷已出队）'; }
+    else serverNote = `（服务端回查：${consumed === null ? '无法回查' : '本卷仍在队列，未入账'}）`;
+  }
+  console.log('AFTER', JSON.stringify({ before: { examId: before.examId, prog: before.prog }, after: { examId: after.examId, prog: after.prog, finished: after.finished }, verdict, serverNote }));
   if (!ok) {
-    console.error('VERIFY_FAILED reload 后进度没涨或没换卷：确认没入账才重试一次。本次未写记录。');
+    console.error('VERIFY_FAILED reload 后未确认入账：本账号已阅数需 +1 且换卷' + serverNote + '。确认没进才重试一次。本次未写记录。');
     c.ws.close(); process.exit(5);
   }
+  const bProg = parseProg(before.prog);
+  const aProg = after.finished ? { self: '完成' } : parseProg(after.prog);
   const noteSafe = (note || '').replace(/"/g, '""');
   fs.appendFileSync(logFile, `${stamp},${tag},${score},${before.prog}->${after.finished ? '完成' : after.prog},"${noteSafe}"\n`);
-  fs.appendFileSync(flagFile, JSON.stringify({ tag, score, note: note || '', examId: before.examId, nextExamId: after.examId, finished: !!after.finished, ts: stamp }) + '\n');
+  fs.appendFileSync(flagFile, JSON.stringify({ tag, score, note: note || '', examId: before.examId, nextExamId: after.examId, selfBefore: bProg.self, selfAfter: aProg.self, finished: !!after.finished, serverNote: serverNote.trim(), ts: stamp }) + '\n');
   console.log('SUCCESS', JSON.stringify({ tag, score, examId: before.examId, nextExamId: after.examId, prog: before.prog + '->' + (after.finished ? '完成' : after.prog), log: path.basename(logFile) }));
   c.ws.close();
 }
@@ -403,11 +460,56 @@ async function doEnter() {
   if (!st.examId && !st.finished) process.exit(1);
 }
 
+// 离线试评（模式 B）：只从 ReviewData 拉取 N 份卷面图到本地，不提交、不动平台队列。
+// 用法：offline <起始序号> <份数>
+// 产出：shots/off-<序号>.jpg + .json、data/round1/offline-manifest.csv
+async function doOffline(startIdx, count) {
+  const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
+  const c = await cdp(port);
+  const st = await pageState(c);
+  if (!st.examGuid) { console.error('NO_EXAM_GUID 当前页面不在阅卷上下文，无法离线拉取（需要处于阅卷页）。'); c.ws.close(); process.exit(1); }
+  const lineId = pickLine(port, st);
+  const group = resolveGroup(st, lineId);
+  const cookies = (await c.send('Network.getAllCookies')).cookies.filter(x => x.domain.includes('7net.cc'));
+  const ck = [...new Map(cookies.map(x => [x.name, x.value])).entries()].map(([n, v]) => `${n}=${v}`).join('; ');
+  const qs = new URLSearchParams((st.url.split('#')[1] || '').split('?')[1] || '');
+  const roundDir = path.join(workDir, 'round1');
+  fs.mkdirSync(roundDir, { recursive: true });
+  const manifest = path.join(roundDir, 'offline-manifest.csv');
+  fs.writeFileSync(manifest, 'tag,examId,image,bytes,sha256\n');
+  let got = 0;
+  for (let i = 0; i < count; i++) {
+    const idx = Number(startIdx) + i;
+    const q = new URLSearchParams(qs); q.set('direction', '1'); q.set('start', String(idx)); q.set('length', '1'); q.set('reviewMode', '0');
+    const r = await fetch('https://yj5.7net.cc/yj-api/Review/ReviewData?' + q, { headers: { Cookie: ck, 'User-Agent': 'Mozilla/5.0' } });
+    const j = await r.json();
+    const it = j?.data?.list?.[0];
+    if (!it) { console.log('OFFLINE_STOP 队列到第 ' + idx + ' 份就没有了，共取 ' + got + ' 份。'); break; }
+    const imgUrl = it.image?.url2 || it.image?.url;
+    if (!imgUrl) { console.log('OFFLINE_SKIP ' + idx + ' 无图片地址'); continue; }
+    const ir = await fetch(imgUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+    if (!ir.ok) { console.log('OFFLINE_SKIP ' + idx + ' 下载失败 HTTP ' + ir.status); continue; }
+    const buf = Buffer.from(await ir.arrayBuffer());
+    if (buf.length < 500) { console.log('OFFLINE_SKIP ' + idx + ' 图片太小'); continue; }
+    const tag = `off-${idx}`;
+    const img = path.join(SHOTS, `${tag}.jpg`);
+    fs.writeFileSync(img, buf);
+    const sha = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
+    fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify({ tag, ts: new Date().toISOString(), line: lineId, group, examId: String(it.id), source: 'offline', url: imgUrl, bytes: buf.length, sha256: sha }, null, 2));
+    fs.appendFileSync(manifest, `${tag},${it.id},${img},${buf.length},${sha}\n`);
+    console.log('OFFLINE', JSON.stringify({ tag, examId: it.id, bytes: buf.length }));
+    got++;
+  }
+  console.log('OFFLINE_DONE ' + got + ' 份已落盘。判分后把结果写入 data/round1/scores-试评.csv（格式见 AGENTS.md），不执行 submit。');
+  c.ws.close();
+  process.exit(got > 0 ? 0 : 1);
+}
+
 async function doVerify(tag) {
   const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
-  const lineId = pickLine(port);
   const c = await cdp(port);
   const s = await pageState(c);
+  const lineId = pickLine(port, s);
   const group = resolveGroup(s, lineId);
   const flagFile = process.env.YJ_FLAGS || path.join(SCORES, `flags-${lineId}-${group}.jsonl`);
   let last = null;
@@ -426,6 +528,12 @@ switch (action) {
   case 'shot': if (!args[0]) { console.error('usage: shot <tag>'); process.exit(1); } await doShot(args[0]); break;
   case 'group': if (!args[0]) { console.error('usage: group <题组>'); process.exit(1); } await doGroup(args[0]); break;
   case 'enter': await doEnter(); break;
+  case 'offline': {
+    const startIdx = Number(args[0]); const count = Number(args[1]);
+    if (!Number.isFinite(startIdx) || !Number.isFinite(count) || count < 1) { console.error('usage: offline <起始序号> <份数>'); process.exit(1); }
+    await doOffline(startIdx, count);
+    break;
+  }
   case 'submit': {
     const tag = args[0]; const score = Number(args[1]); const note = args.slice(2).filter(a => !a.startsWith('--')).join(' ');
     if (!tag || !Number.isFinite(score)) { console.error('usage: submit <tag> <分数> "备注" [--api]'); process.exit(1); }
@@ -439,8 +547,9 @@ switch (action) {
   lines                列出各线账号（不含密码）
   grab <tag>           抓当前卷原图（examId 校验）；失败=缺图·待核，退出码非 0
   shot <tag>           整页截图（仅取证，不用于判分）
-  submit <tag> <分> "备注" [--api]   判分提交；要求先 grab 过该 tag，reload 确认后写 CSV+JSONL
+  submit <tag> <分> "备注" [--api]   判分提交；要求先 grab 过该 tag；reload 后「本账号已阅数+1且换卷」才入账
   group <题组>          把当前窗口切到指定题组
-  enter                重进阅卷页（reload + 等待出卷）
+  enter                重进阅卷页（reload + 等待出卷 + 点掉确认弹窗）
+  offline <起序号> <份数>   离线试评（模式 B）：只拉卷面图到本地，不提交
   verify [<tag>]       核对最后一条记录与平台当前状态`);
 }
