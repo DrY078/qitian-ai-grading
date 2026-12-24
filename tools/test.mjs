@@ -99,6 +99,14 @@ test('judgeAdvance：已阅数+1且换卷才算成功', () => {
   assert.equal(judgeAdvance('49/92/462', '', '111', '', true), 'need-server-check');
   // 没换卷 → 失败
   assert.equal(judgeAdvance('49/92/462', '50/92/462', '111', '111', false), 'fail');
+  // 组末换到下一题组：进度重置 149→0 → 需要服务端回查
+  assert.equal(judgeAdvance('149/149/10', '0/92/462', '111', '222', false), 'need-server-check');
+  // 出现「当前任务已完成」但 examId 没变 → 需要服务端回查
+  assert.equal(judgeAdvance('10/50/100', '10/50/100', '111', '111', true), 'need-server-check');
+});
+
+test('parsePageText：当前任务已完成 文案识别为完成态', () => {
+  assert.equal(parsePageText('当前任务已完成！').finished, true);
 });
 
 test('localDate：YYYY-MM-DD 格式', () => {

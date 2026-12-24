@@ -65,7 +65,7 @@ node tools\check.mjs
    没变 = 先 reload 核对，确认没入账再重试一次，绝不连续点提交
 ```
 
-- 试评（第 2 步）若要零风险，用**模式 B 离线判分**：`node tools\yj.mjs offline <起序号> <份数>` 只把卷面图拉到本地（不动平台队列），判分结果写 `data/round1/scores-试评.csv`，不执行 submit。
+- 试评（第 2 步）若要零风险，用**模式 B 离线判分**：`node tools\yj.mjs offline <起序号> <份数>`（例 `offline 0 20`）只把卷面图拉到本地（不动平台队列），标签 `off-<线>-<序号>`、清单 `data/round1/offline-manifest-<线>.csv`（不占正式连续编号），判分结果写 `data/round1/scores-试评.csv`，不执行 submit。
 
 - 标签：`<线>-<三位序号>`，例如 A 线 `A-001`。**全流程连续编号、跨题组不重置**（A-001、A-002…一路往后），起点 = 本线已用最大序号 + 1（首次从 001 开始）。不要按「本组已阅数」编号，否则跨题组会撞号、汇总去重会丢数据。
 - 分数必须落在题组满分内，且是 `scoreStep` 的整数倍（如某组只收偶数分，`config/exam.yaml` 里配 `scoreStep: 2`；提交工具会自动校验）。

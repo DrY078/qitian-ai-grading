@@ -96,11 +96,13 @@ async function pageState(c) {
   const p = parsePageText(raw);
   const hash = (url || '').split('#')[1] || '';
   const qs = new URLSearchParams(hash.split('?')[1] || '');
+  let tz = qs.get('tz') || '';
+  if (!tz) { try { tz = new URL(url).searchParams.get('th') || ''; } catch { /* 非标准 URL */ } }
   return {
     ...p,
     url, host: (url || '').replace(/^https?:\/\//, '').split('/')[0],
     isNew: /yj5/.test(url || ''),
-    tz: qs.get('tz') || '',
+    tz,
     examGuid: qs.get('examGuid') || '',
     teacherGuid: qs.get('teacherGuid') || '',
   };
@@ -205,23 +207,9 @@ async function doGrab(tag) {
     } catch (e) { return fail('ReviewData 抓图异常：' + e.message); }
   }
 
-  // 路径二（旧版）：performance 里最后一张 yjimage 原图；失败同样按缺图处理
-  try {
-    const urls = await c.ev(`JSON.stringify(performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/yjimage|oss/i.test(u)).slice(-5))`);
-    const arr = JSON.parse(urls || '[]');
-    if (!arr.length) return fail('旧版页面取不到 yjimage 图片地址');
-    const r = await fetch(arr[arr.length - 1], { headers: { 'User-Agent': 'Mozilla/5.0' } });
-    if (!r.ok) return fail('旧版图片下载 HTTP ' + r.status);
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length < 500) return fail('旧版图片太小，疑似占位图');
-    const out = path.join(SHOTS, `${tag}.jpg`);
-    fs.writeFileSync(out, buf);
-    meta.source = 'performance'; meta.url = arr[arr.length - 1]; meta.bytes = buf.length;
-    meta.sha256 = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);
-    fs.writeFileSync(path.join(SHOTS, `${tag}.json`), JSON.stringify(meta, null, 2));
-    console.log('OK', JSON.stringify(meta));
-    c.ws.close(); return;
-  } catch (e) { return fail('旧版抓图异常：' + e.message); }
+  // 旧版界面（yj.7net.cc）：性能记录里的「最后一张 yjimage」可能来自预加载的下一份卷，
+  // 且没有任何字段能校验它属于当前 examId —— 已禁用该路径，按缺图处理。
+  return fail('旧版界面抓图无法校验当前卷（会抓到预加载的下一份），已禁用；请用新版界面(yj5.7net.cc)抓图');
 }
 
 // 关掉页面上的确认弹窗（组末「当前任务已完成…是否继续评阅？」等）
@@ -236,7 +224,8 @@ async function dismissDialogs(c) {
   } catch { /* 页面无弹窗则忽略 */ }
 }
 
-// 服务端回查：本卷是否已被消费（从本账号任务队列消失）
+// 服务端回查：本卷是否已被消费（从本账号该题组队列消失）
+// 返回 true=已出队 / false=仍在队列 / null=回查不可用（接口异常、登录失效等，绝不能当成功）
 async function serverConsumed(c, before) {
   if (!before.isNew || !before.examGuid) return null;   // 旧版/缺 examGuid 无法回查
   try {
@@ -246,8 +235,11 @@ async function serverConsumed(c, before) {
     for (const start of [0, 1, 2, 3]) {
       const q = new URLSearchParams(qs); q.set('direction', '1'); q.set('start', String(start)); q.set('length', '1'); q.set('reviewMode', '0');
       const r = await fetch('https://yj5.7net.cc/yj-api/Review/ReviewData?' + q, { headers: { Cookie: ck, 'User-Agent': 'Mozilla/5.0' } });
+      if (!r.ok) return null;
       const j = await r.json();
-      const it = j?.data?.list?.[0];
+      if (!j || (j.status !== undefined && Number(j.status) !== 200)) return null;
+      if (!j.data || !Array.isArray(j.data.list)) return null;
+      const it = j.data.list[0];
       if (it && String(it.id) === String(before.examId)) return false;   // 还在队列里：没入账
     }
     return true;   // 队列里找不到本卷：已消费
@@ -307,8 +299,11 @@ async function doSubmit(tag, score, note) {
     let after = await pageState(c);
     for (let i = 0; i < 12; i++) {
       const verdict = judgeAdvance(before.prog, after.prog, before.examId, after.examId, after.finished);
-      // 只在「确认成功」或「真正的完成页」时停；页面还在加载（无 examId 且无完成提示）继续等
-      if (verdict === 'ok' || (verdict === 'need-server-check' && after.finished)) break;
+      const bSelf = parseProg(before.prog).self;
+      const aSelf = parseProg(after.prog).self;
+      const reset = Number.isFinite(bSelf) && Number.isFinite(aSelf) && aSelf < bSelf;
+      // 只在「确认成功」或「完成页 / 进度重置」时停；页面还在加载（无 examId 且无完成提示）继续等
+      if (verdict === 'ok' || (verdict === 'need-server-check' && (after.finished || reset))) break;
       await sleep(1500);
       await dismissDialogs(c);
       after = await pageState(c);
@@ -359,6 +354,7 @@ async function doSubmit(tag, score, note) {
       return i.value;
     })()`);
     console.log('SET', setres);
+    if (String(setres).trim() !== String(score)) { console.error('SUBMIT_INPUT_MISMATCH 输入框回读值=' + setres + ' 目标=' + score); c.ws.close(); process.exit(3); }
     await sleep(900);
     let btn = await c.ev(`(()=>{let b=document.querySelector('button.saveScoreBtn');return b?{disabled:b.disabled,visible:b.offsetParent!==null}:null})()`);
     let waited = 0;
@@ -384,17 +380,17 @@ async function doSubmit(tag, score, note) {
       return i.value;
     })()`);
     console.log('SET', setres);
-    if (setres === 'no #tbs1') { console.error('OLD_UI_INPUT_NOT_FOUND'); c.ws.close(); process.exit(3); }
+    if (String(setres).trim() !== String(score)) { console.error('SUBMIT_INPUT_MISMATCH 输入框回读值=' + setres + ' 目标=' + score); c.ws.close(); process.exit(3); }
     await sleep(800);
     await c.ev(`(()=>{const b=document.querySelector('#subfen'); if(!b) return 'no btn'; b.click(); return 'clicked';})()`);
     after = await waitAdvance();
   }
 
-  // 质量守则：reload 后以「本账号已阅数 +1 且换卷」为准；出现完成页时再回查服务端队列
+  // 质量守则：reload 后以「本账号已阅数 +1 且换卷」为准；任何不明确态（完成页/换组/进度重置/未推进）都回查服务端队列
   const verdict = judgeAdvance(before.prog, after.prog, before.examId, after.examId, after.finished);
   let ok = verdict === 'ok';
   let serverNote = '';
-  if (verdict === 'need-server-check') {
+  if (!ok) {
     const consumed = await serverConsumed(c, before);
     if (consumed === true) { ok = true; serverNote = '（服务端回查：本卷已出队）'; }
     else serverNote = `（服务端回查：${consumed === null ? '无法回查' : '本卷仍在队列，未入账'}）`;
@@ -438,10 +434,11 @@ async function doGroup(tz) {
   for (let i = 0; i < 20; i++) {
     await sleep(1500);
     st = await pageState(c);
-    if (st.examId || st.finished) break;
+    if (st.tz === tz && (st.examId || st.finished)) break;
   }
   console.log(JSON.stringify({ group: tz, ...st }, null, 2));
   c.ws.close();
+  if (st.tz !== tz) { console.error(`GROUP_MISMATCH 目标题组 ${tz}，当前 URL 题组 ${st.tz || '(空)'}`); process.exit(1); }
   if (!st.examId && !st.finished) process.exit(1);
 }
 
@@ -449,10 +446,13 @@ async function doEnter() {
   const port = process.env.YJ_PORT || (accounts[0] && accounts[0].port) || '9225';
   const c = await cdp(port);
   await c.send('Page.reload', { ignoreCache: false });
+  await sleep(3000);
+  await dismissDialogs(c);
   let st = await pageState(c);
   for (let i = 0; i < 20; i++) {
     if (st.examId || st.finished) break;
     await sleep(1500);
+    await dismissDialogs(c);
     st = await pageState(c);
   }
   console.log(JSON.stringify(st, null, 2));
@@ -475,7 +475,8 @@ async function doOffline(startIdx, count) {
   const qs = new URLSearchParams((st.url.split('#')[1] || '').split('?')[1] || '');
   const roundDir = path.join(workDir, 'round1');
   fs.mkdirSync(roundDir, { recursive: true });
-  const manifest = path.join(roundDir, 'offline-manifest.csv');
+  // 每线一份清单，避免多账号同时试评互相覆盖
+  const manifest = path.join(roundDir, `offline-manifest-${lineId}.csv`);
   fs.writeFileSync(manifest, 'tag,examId,image,bytes,sha256\n');
   let got = 0;
   for (let i = 0; i < count; i++) {
@@ -491,7 +492,7 @@ async function doOffline(startIdx, count) {
     if (!ir.ok) { console.log('OFFLINE_SKIP ' + idx + ' 下载失败 HTTP ' + ir.status); continue; }
     const buf = Buffer.from(await ir.arrayBuffer());
     if (buf.length < 500) { console.log('OFFLINE_SKIP ' + idx + ' 图片太小'); continue; }
-    const tag = `off-${idx}`;
+    const tag = `off-${lineId}-${String(idx).padStart(3, '0')}`;
     const img = path.join(SHOTS, `${tag}.jpg`);
     fs.writeFileSync(img, buf);
     const sha = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 16);

@@ -84,6 +84,7 @@ const settingsCfg = readCfg('settings.yaml');
 const batchSize = (settingsCfg.params && settingsCfg.params.batchSize) || exam.batchSize || 50;
 const acctCfg = readCfg('accounts.yaml');
 const acct = (acctCfg.accounts || []).find(a => a.id === line) || { port: '?' };
+// 提示词里不再出现端口：线跟人走（teacherGuid / 页面账号识别），请先跑 state 核对。
 const endNum = startNum + batchSize - 1;
 const pad = n => String(n).padStart(3, '0');
 const gi = groupOrder.indexOf(group);
@@ -91,7 +92,7 @@ const nextGroup = gi >= 0 && gi < groupOrder.length - 1 ? groupOrder[gi + 1] : '
 // 用本机时区生成日期（保证凌晨 0–8 点归档名不落前一天）
 const today = localDate();
 
-const prompt = `你是「${exam.name}」批量阅卷的 ${line} 线下一棒。只批 ${group}，只碰 ${line} 线窗口（端口 ${acct.port}）。
+const prompt = `你是「${exam.name}」批量阅卷的 ${line} 线下一棒。只批 ${group}，只碰 ${line} 线窗口（线按 URL 里的 teacherGuid / 页面账号识别，先跑 state 核对；不要按端口认线）。
 
 开工先做：
 1. 读 config/rubric.md（定稿标准）+ workflow/05-质量守则与红线.md。
